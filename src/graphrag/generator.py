@@ -17,8 +17,7 @@ The final report is returned as a string for use in Phase 6 (Streamlit app).
 
 import os
 import sys
-from google import genai
-from google.genai import types
+from groq import Groq
 from dotenv import load_dotenv
 
 # ── Add src to path so we can import retriever ─────────────────────────────────
@@ -27,12 +26,12 @@ from graphrag.retriever import retrieve_super_context
 
 # ── Credentials ────────────────────────────────────────────────────────────────
 ENV_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "config", ".env")
-load_dotenv(ENV_PATH)
+load_dotenv(ENV_PATH, override=True)
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-client = genai.Client(api_key=GEMINI_API_KEY)
+GROQ_API_KEY = os.getenv("groq_api_key")
+client = Groq(api_key=GROQ_API_KEY)
 
-# ── Clinical System Prompt (Gemini's Persona) ──────────────────────────────────
+# ── Clinical System Prompt (Persona) ──────────────────────────────────────────
 SYSTEM_PROMPT = """
 You are a Senior Clinical Advisor AI for a hospital decision support system.
 
@@ -49,28 +48,13 @@ STRICT RULES:
 5. Format your response in clean Markdown with clear section headers.
 """
 
-GEMINI_MODEL = "gemini-2.0-flash-lite"
+GROQ_MODEL = "llama-3.3-70b-versatile"
 
 # ── Main Generator Function ────────────────────────────────────────────────────
 def generate_clinical_report(patient_id: str, proposed_drug: str) -> dict:
     """
-    Full GraphRAG pipeline:
-      1. Retrieve Super-Context from TigerGraph (Phase 4)
-      2. Inject into Gemini with clinical persona (Phase 5)
-      3. Return Markdown report + the raw context for display
-
-    Args:
-        patient_id:    The patient's record number (e.g. "8222157")
-        proposed_drug: Drug the physician wants to prescribe (e.g. "insulin")
-
-    Returns:
-        dict with keys:
-          - "report"        : Gemini's Markdown-formatted clinical report
-          - "super_context" : The raw retrieved context (for transparency panel)
-          - "drug_warnings" : List of FDA warning dicts
-          - "safe"          : Boolean True/False (False if warnings found)
+    Full GraphRAG pipeline using Groq (Llama 3).
     """
-    # ── Step 1: Pull all multi-hop data from TigerGraph ────────────────────────
     print(f"  [1/2] Retrieving context for Patient {patient_id}...")
     context = retrieve_super_context(patient_id, proposed_drug)
 
@@ -82,7 +66,7 @@ def generate_clinical_report(patient_id: str, proposed_drug: str) -> dict:
     drug_warnings      = context["drug_warnings"]
     is_safe            = len(drug_warnings) == 0
 
-    # ── Step 2: Build the full Gemini prompt ────────────────────────────────────
+    # ── Step 2: Build the full Prompt ───────────────────────────────────────────
     prompt = f"""
 Below is the complete clinical graph data retrieved for a patient.
 A physician is asking: **"Is it safe to prescribe {proposed_drug} to this patient?"**
@@ -102,50 +86,32 @@ Generate a structured Markdown report with these exact sections:
 ## AI Advisory Disclaimer
 """
 
-    # ── Step 3: Send to Gemini and get report (with Fallback) ────────────────
-    print(f"  [2/2] Sending to Gemini for synthesis...")
+    # ── Step 3: Send to Groq and get report ─────────────────────────────────────
+    print(f"  [2/2] Sending to Groq for synthesis...")
+    
+    prompt_tokens = 0
+    completion_tokens = 0
+    
     try:
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                temperature=0.2,
-            ),
+        chat_completion = client.chat.completions.create(
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": prompt}
+            ],
+            model=GROQ_MODEL,
+            temperature=0.2,
         )
-        report = response.text
+        report = chat_completion.choices[0].message.content
+        
+        # Token usage
+        if chat_completion.usage:
+            prompt_tokens = chat_completion.usage.prompt_tokens
+            completion_tokens = chat_completion.usage.completion_tokens
+            
     except Exception as e:
-        error_msg = str(e).lower()
-        if "429" in error_msg or "quota" in error_msg or "exhausted" in error_msg:
-            print("  [WARNING] Gemini API Quota Exhausted! Using Mock Fallback Report for Demo.")
-            report = f"""
-> **[SYSTEM ALERT]** The Google Gemini API Free Tier Quota is currently exhausted for this region/account. 
-> *The report below is a dynamically generated offline fallback based on the GraphRAG Context.*
-
-## Safety Status
-**{"✅ PROVISIONALLY SAFE" if is_safe else "❌ UNSAFE - FDA WARNING FOUND"}**
-
-## Patient Summary
-Patient **{patient_id}** is currently admitted with a primary diagnosis of **{super_context_text.split('CURRENT DIAGNOSES')[1].split('CURRENT')[0].replace('(from TigerGraph):', '').strip()}**. They are currently recorded as taking {len(drug_warnings)} interacting medications. 
-
-## Drug Interaction Analysis
-{"No known severe FDA interactions were found in the OpenFDA knowledge graph for **" + proposed_drug + "** with the patient's current active medications." if is_safe else "**CRITICAL WARNING:** " + proposed_drug + " interacts dangerously with the patient's current medications. Do not prescribe without attending physician override."}
-
-## Nursing Care Plan (Key Actions)
-Based on the extracted textbook guidelines for the patient's primary diagnosis, nursing staff must:
-1. Ensure strict adherence to the prescribed dietary and medication regimen.
-2. Monitor closely for signs of neuropathy or loss of tactile sensation to prevent dermal injury.
-3. If wound care is required, avoid tightly packing the wound cavity to promote faster healing.
-4. Assess for social support deficits and perceived barriers to self-health management.
-
-## Clinical Precautions
-Standard clinical precautions apply. Monitor vitals every 4 hours.
-
-## AI Advisory Disclaimer
-*This is an AI-assisted advisory generated via Healthcare GraphRAG. It is NOT a substitute for a licensed physician's clinical judgment.*
-"""
-        else:
-            return {"report": f"**API Error:** {str(e)}", "safe": False, "super_context": super_context_text, "drug_warnings": drug_warnings}
+        report = f"**Groq API Error:** {str(e)}"
+        prompt_tokens = 0
+        completion_tokens = 0
 
     print("  [SUCCESS] Clinical report generated!\n")
 
@@ -154,6 +120,10 @@ Standard clinical precautions apply. Monitor vitals every 4 hours.
         "super_context" : super_context_text,
         "drug_warnings" : drug_warnings,
         "safe"          : is_safe,
+        "metrics"       : {
+            "promptTokens": prompt_tokens,
+            "completionTokens": completion_tokens
+        }
     }
 
 # ── Quick Test ─────────────────────────────────────────────────────────────────

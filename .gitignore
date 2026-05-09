@@ -25,3 +25,9 @@ __pycache__/
 # Project specific
 data/raw/
 data/processed/
+node_modules/
+*.json
+!pyproject.toml
+!package.json
+!uv.lock
+ping_test.py
